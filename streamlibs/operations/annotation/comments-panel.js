@@ -5,13 +5,13 @@ import {
   ANNOTATION_DEFAULT_USERNAME,
   ANNOTATION_REFRESH_EVENT,
 } from '../../utils/constants.js';
-import { COMMENT_STATUSES } from './store.js';
 import createAnnotationServiceClient from './service.js';
 import requestParentCollabRefresh from './collab-sync.js';
 import syncFragmentEditDisabledHints from './fragment-hints.js';
 import { hideGlobalSnackbar, showGlobalSnackbar } from '../../utils/snackbar.js';
 
 const MAX_LINK_DISPLAY_LENGTH = 60;
+const THREAD_STATUS_OPTIONS = Object.freeze(['Open', 'Accepted', 'Rejected', 'Closed']);
 
 function truncateUrl(url) {
   if (url.length <= MAX_LINK_DISPLAY_LENGTH) return url;
@@ -43,6 +43,7 @@ export default function createCommentsPanelController({
   let activeCommentEditor = null;
   let popupDraft = '';
   let popupDraftKey = '';
+  let reviewerStatusUpdatePending = false;
   let pendingCommentsPanelRefresh = false;
   const panelReplyDrafts = new Map();
   const pendingReplyComposerKeys = new Set();
@@ -271,6 +272,239 @@ export default function createCommentsPanelController({
     if (!thread) return false;
     if (annotationUI.inlineMode || annotationUI.annotationMode !== 'comments') return false;
     return isCurrentUserCollabOwner();
+  }
+
+  function normalizeRole(value) {
+    return `${value || ''}`
+      .trim()
+      .toLowerCase()
+      .replace(/[_-]+/g, ' ');
+  }
+
+  function getParticipantProfileId(participant) {
+    if (!participant || typeof participant !== 'object') return '';
+    const candidate = participant.profileId
+      ?? participant.profile_id
+      ?? participant.userProfileId
+      ?? participant.user_profile_id
+      ?? participant.userId
+      ?? participant.user_id
+      ?? participant.id;
+    return `${candidate || ''}`.trim();
+  }
+
+  function getParticipantDisplayName(participant, index) {
+    const value = participant?.username
+      || participant?.displayName
+      || participant?.fullName
+      || participant?.name
+      || participant?.email
+      || participant?.userName
+      || participant?.user_name
+      || '';
+    return `${value || ''}`.trim() || `Reviewer ${index + 1}`;
+  }
+
+  function isReviewerParticipant(participant) {
+    const role = normalizeRole(
+      participant?.role
+      || participant?.collabRole
+      || participant?.type
+      || participant?.participantRole,
+    );
+    return role === 'reviewer' || role.endsWith(' reviewer') || role.includes(' reviewer ');
+  }
+
+  function isReviewerMarkedComplete(participant) {
+    if (!participant || typeof participant !== 'object') return false;
+    if (
+      participant.reviewComplete === true
+      || participant.reviewCompleted === true
+      || participant.isReviewComplete === true
+      || participant.completed === true
+    ) {
+      return true;
+    }
+    const normalizedStatus = normalizeRole(
+      participant.reviewStatus
+      || participant.review_state
+      || participant.state
+      || participant.status,
+    );
+    return normalizedStatus === 'complete' || normalizedStatus === 'completed';
+  }
+
+  function getReviewerParticipants() {
+    const participants = annotationState.latestRemoteCollabSnapshot?.collab?.participants;
+    if (!Array.isArray(participants)) return [];
+    return participants
+      .filter((participant) => participant && typeof participant === 'object')
+      .filter((participant) => isReviewerParticipant(participant))
+      .map((participant, index) => ({
+        raw: participant,
+        profileId: getParticipantProfileId(participant),
+        displayName: getParticipantDisplayName(participant, index),
+        isComplete: isReviewerMarkedComplete(participant),
+      }))
+      .filter((participant) => participant.profileId);
+  }
+
+  function getCurrentReviewerProfileId() {
+    const currentUser = getCurrentUserIdentity();
+    return `${currentUser?.profileId || ''}`.trim();
+  }
+
+  function getSelectedReviewerProfileId(reviewers) {
+    const available = Array.isArray(reviewers) ? reviewers : [];
+    const selected = `${annotationState.selectedReviewerProfileId || ''}`.trim();
+    if (selected && available.some((reviewer) => reviewer.profileId === selected)) return selected;
+    annotationState.selectedReviewerProfileId = '';
+    return '';
+  }
+
+  function canLoggedInReviewerEditSelection(selectedReviewerProfileId, reviewers) {
+    const currentProfileId = getCurrentReviewerProfileId();
+    if (!currentProfileId || !selectedReviewerProfileId) return false;
+    if (!Array.isArray(reviewers) || !reviewers.length) return false;
+    const isCurrentUserReviewer = reviewers.some((reviewer) => reviewer.profileId === currentProfileId);
+    return isCurrentUserReviewer && currentProfileId === selectedReviewerProfileId;
+  }
+
+  function notifyParentReviewerCompletionUpdate(reviewerProfileId) {
+    if (!window.parent || window.parent === window) return;
+    const cfg = window.streamConfig || {};
+    const collabId = `${cfg.collabId || cfg.collab_id || ''}`.trim();
+    if (!collabId || !reviewerProfileId) return;
+    window.parent.postMessage({
+      type: 'STREAM_REVIEWER_COMPLETION_UPDATED',
+      collabId,
+      reviewerProfileId,
+      reviewStatus: 'complete',
+    }, '*');
+  }
+
+  function markReviewerAsCompleteInSnapshot(reviewerProfileId) {
+    const collab = annotationState.latestRemoteCollabSnapshot?.collab;
+    const participants = collab?.participants;
+    if (!Array.isArray(participants)) return false;
+    const participant = participants.find(
+      (item) => getParticipantProfileId(item) === reviewerProfileId,
+    );
+    if (!participant) return false;
+    participant.reviewComplete = true;
+    participant.reviewCompleted = true;
+    participant.isReviewComplete = true;
+    participant.reviewStatus = 'complete';
+    participant.reviewCompletedAt = new Date().toISOString();
+    return true;
+  }
+
+  function completeReviewerIfAllowed(selectedReviewerProfileId, reviewers) {
+    if (!canLoggedInReviewerEditSelection(selectedReviewerProfileId, reviewers)) {
+      showGlobalSnackbar('Only the logged-in reviewer can mark their review as complete.');
+      renderReviewerControls();
+      return false;
+    }
+    const selectedReviewer = reviewers.find(
+      (reviewer) => reviewer.profileId === selectedReviewerProfileId,
+    );
+    if (selectedReviewer?.isComplete) return false;
+    reviewerStatusUpdatePending = true;
+    renderReviewerControls();
+    try {
+      const updated = markReviewerAsCompleteInSnapshot(selectedReviewerProfileId);
+      if (!updated) {
+        showGlobalSnackbar('Could not update reviewer completion status.');
+        return false;
+      }
+      notifyParentReviewerCompletionUpdate(selectedReviewerProfileId);
+      requestParentCollabRefresh('reviewer-completed');
+      hideGlobalSnackbar();
+      renderCommentsPanel();
+      showGlobalSnackbar('Review marked as complete.');
+      return true;
+    } finally {
+      reviewerStatusUpdatePending = false;
+      renderReviewerControls();
+    }
+  }
+
+  function enforceThreadStatusSelectOptions(root = annotationUI.panelListEl) {
+    if (!root) return;
+    const statusSelects = root.querySelectorAll(
+      '.annotation-panel-status-select:not(.annotation-reviewer-select)',
+    );
+    statusSelects.forEach((statusSelect) => {
+      if (!(statusSelect instanceof HTMLSelectElement)) return;
+      const { threadId } = statusSelect.dataset;
+      const thread = threadId ? store.getThreadById(threadId) : null;
+      const normalizedThreadStatus = store.normalizeCommentStatus(thread?.status || '');
+      const selectedStatus = THREAD_STATUS_OPTIONS.includes(normalizedThreadStatus)
+        ? normalizedThreadStatus
+        : THREAD_STATUS_OPTIONS[0];
+      statusSelect.innerHTML = '';
+      THREAD_STATUS_OPTIONS.forEach((status) => {
+        const option = document.createElement('option');
+        option.value = status;
+        option.textContent = status;
+        option.selected = selectedStatus === status;
+        statusSelect.appendChild(option);
+      });
+    });
+  }
+
+  function renderReviewerControls() {
+    const heading = annotationUI.panelEl?.querySelector('.annotation-comments-panel-heading');
+    if (!(heading instanceof HTMLElement)) return;
+    let controls = heading.querySelector('.annotation-reviewer-controls');
+    if (!(controls instanceof HTMLElement)) {
+      controls = document.createElement('div');
+      controls.className = 'annotation-reviewer-controls';
+      heading.appendChild(controls);
+    }
+
+    const reviewers = getReviewerParticipants();
+    if (!reviewers.length) {
+      controls.innerHTML = '';
+      controls.classList.add('is-empty');
+      return;
+    }
+    controls.classList.remove('is-empty');
+
+    const selectedReviewerProfileId = getSelectedReviewerProfileId(reviewers);
+    controls.innerHTML = `
+      <div class="annotation-reviewer-controls-row">
+        <select
+          id="annotation-reviewer-select"
+          class="annotation-reviewer-select annotation-panel-status-select"
+          ${reviewerStatusUpdatePending ? 'disabled' : ''}
+          aria-label="Reviewer"
+        ></select>
+      </div>
+    `;
+
+    const reviewerSelect = controls.querySelector('.annotation-reviewer-select');
+    if (!(reviewerSelect instanceof HTMLSelectElement)) return;
+
+    reviewerSelect.disabled = reviewerStatusUpdatePending;
+    reviewerSelect.title = 'Reviewer details are visible to everyone.';
+    const placeholderOption = document.createElement('option');
+    placeholderOption.value = '';
+    placeholderOption.textContent = 'Reviewer';
+    placeholderOption.selected = !selectedReviewerProfileId;
+    reviewerSelect.appendChild(placeholderOption);
+
+    const currentProfileId = getCurrentReviewerProfileId();
+    reviewers.forEach((reviewer) => {
+      const option = document.createElement('option');
+      option.value = reviewer.profileId;
+      option.textContent = reviewer.isComplete
+        ? `✓ ${reviewer.displayName}`
+        : reviewer.displayName;
+      option.selected = reviewer.profileId === selectedReviewerProfileId;
+      option.disabled = reviewer.profileId !== currentProfileId;
+      reviewerSelect.appendChild(option);
+    });
   }
 
   function getCommentEditorKey(threadId, commentId) {
@@ -1036,6 +1270,7 @@ export default function createCommentsPanelController({
     if (panelTitle instanceof HTMLElement) {
       panelTitle.textContent = 'Annotations';
     }
+    renderReviewerControls();
 
     if (assetsPanel
       && annotationUI.annotationMode === 'assets'
@@ -1126,11 +1361,11 @@ export default function createCommentsPanelController({
             statusSelect.title = restrictionMessage;
             statusSelect.setAttribute('aria-label', restrictionMessage);
           }
-          COMMENT_STATUSES.forEach((status) => {
+          THREAD_STATUS_OPTIONS.forEach((status) => {
             const option = document.createElement('option');
             option.value = status;
             option.textContent = status;
-            option.selected = thread.status === status;
+            option.selected = store.normalizeCommentStatus(thread.status) === status;
             statusSelect.appendChild(option);
           });
           statusControls.append(statusSelect);
@@ -1278,6 +1513,8 @@ export default function createCommentsPanelController({
         annotationUI.panelListEl.appendChild(assetsPanel.buildRemoteAssetCard(item.asset));
       }
     });
+
+    enforceThreadStatusSelectOptions(annotationUI.panelEl);
 
     if (scrollContainer) scrollContainer.scrollTop = savedScrollTop;
     syncPendingPanelStates();
@@ -2260,6 +2497,22 @@ export default function createCommentsPanelController({
       if (annotationUI.inlineMode) return;
       if (!isCommentsServiceAvailable()) return;
       if (!(target instanceof HTMLSelectElement)) return;
+      if (target.classList.contains('annotation-reviewer-select')) {
+        const reviewers = getReviewerParticipants();
+        const selectedReviewerProfileId = `${target.value || ''}`.trim();
+        if (!selectedReviewerProfileId) return;
+        if (!canLoggedInReviewerEditSelection(selectedReviewerProfileId, reviewers)) {
+          target.value = getSelectedReviewerProfileId(reviewers);
+          showGlobalSnackbar('Only the logged-in reviewer can mark their review as complete.');
+          renderReviewerControls();
+          return;
+        }
+        annotationState.selectedReviewerProfileId = selectedReviewerProfileId;
+        hideGlobalSnackbar();
+        renderReviewerControls();
+        completeReviewerIfAllowed(selectedReviewerProfileId, reviewers);
+        return;
+      }
       if (!target.classList.contains('annotation-panel-status-select')) return;
       const { threadId } = target.dataset;
       if (!threadId) return;
@@ -2275,7 +2528,9 @@ export default function createCommentsPanelController({
         return;
       }
       const previousStatus = thread.status;
-      const nextStatus = target.value;
+      const nextStatus = THREAD_STATUS_OPTIONS.includes(target.value)
+        ? target.value
+        : THREAD_STATUS_OPTIONS[0];
       target.value = previousStatus;
       target.disabled = true;
       annotationState.activeThreadId = thread.id;

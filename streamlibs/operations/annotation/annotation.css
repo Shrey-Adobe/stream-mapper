@@ -164,7 +164,10 @@ body.annotation-mode main::-webkit-scrollbar {
 .annotation-comments-panel-heading {
   display: inline-flex;
   align-items: center;
+  flex-direction: column;
+  gap: 6px;
   min-width: 0;
+  width: 100%;
 }
 
 .annotation-comments-panel-header h3 {
@@ -172,6 +175,40 @@ body.annotation-mode main::-webkit-scrollbar {
   color: #1d4ed8;
   font-size: 16px;
   flex: 0 0 auto;
+  align-self: flex-start;
+}
+
+.annotation-reviewer-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+}
+
+.annotation-reviewer-controls.is-empty {
+  display: none;
+}
+
+.annotation-reviewer-controls-row {
+  display: flex;
+  gap: 6px;
+  width: 100%;
+}
+
+.annotation-reviewer-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 20px;
+}
+
+.annotation-reviewer-select:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.annotation-reviewer-select option:disabled {
+  color: #1f2937;
+  cursor: not-allowed;
 }
 
 .annotation-comments-content {
